@@ -1,8 +1,7 @@
-# Builds the multi-arch image and publishes it to GHCR on every merge to main.
-#
-# Runs on the self-hosted runners (Mac mini or Beast, whichever is free) so the persistent
-# BuildKit cache makes rebuilds take well under a minute. Only `push` to main (and manual dispatch by a
-# maintainer) can reach these machines; pull requests never run here (see ci.yml).
+# Owner pushes compile both Linux binaries in one disposable Rivet guest. Only the
+# trusted main publisher (Mac mini or Beast) may log in to GHCR. A manual main
+# dispatch uses the original Dockerfile and persistent builder if Rivet is down.
+# Never enable pull_request on this workflow.
 name: Release image
 
 on:
@@ -18,21 +17,70 @@ concurrency:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   IMAGE: ghcr.io/listaculous/listaculous
   PLATFORMS: linux/amd64,linux/arm64
 
 jobs:
+  native:
+    if: github.event_name == 'push' && github.actor == 'djedi' && github.repository == 'listaculous/listaculous'
+    runs-on: rivet-list-${{ github.run_id }}-${{ github.run_attempt }}
+    timeout-minutes: 24
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      bundle: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.compile.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: version
+        run: echo "version=$(date -u +%Y.%m.%d.%H%M)" >> "$GITHUB_OUTPUT"
+      - name: Compile both musl architectures
+        id: compile
+        env:
+          LISTACULOUS_VERSION: ${{ steps.version.outputs.version }}
+        run: bash .github/scripts/rivet-build.sh
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: listaculous-${{ github.sha }}-${{ github.run_attempt }}
+          path: native/
+          retention-days: 1
+          if-no-files-found: error
+
   build:
+    needs: native
+    permissions:
+      contents: read
+      packages: write
     # Manual runs can pick any branch; only main may publish the production tags.
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.native.result == 'success' || needs.native.result == 'skipped')
     # Any idle self-hosted Listaculous runner (the Mac mini or Beast).
     runs-on: [self-hosted, listaculous]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Download the exact guest build
+        if: needs.native.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.native.outputs.bundle }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: native
+      - name: Verify both architectures before registry login
+        if: needs.native.result == 'success'
+        env:
+          PAYLOAD: ${{ needs.native.outputs.digest }}
+          VERSION: ${{ needs.native.outputs.version }}
+        run: python3 .github/scripts/rivet-package.py
 
       - name: CI Docker config
         run: |
@@ -68,12 +116,15 @@ jobs:
 
       - name: Tags
         id: meta
+        env:
+          BUILT_VERSION: ${{ needs.native.outputs.version }}
         run: |
           # Calendar version from the build start time (UTC): YYYY.MM.DD.HHMM. Releases run one at a
           # time; if the previous one published in this same minute, wait for the next minute.
           # Cargo.toml's version isn't used for images.
-          version=$(date -u +%Y.%m.%d.%H%M)
+          version=${BUILT_VERSION:-$(date -u +%Y.%m.%d.%H%M)}
           while docker buildx imagetools inspect "$IMAGE:$version" >/dev/null 2>&1; do
+            if [ -n "$BUILT_VERSION" ]; then echo 'Refusing to overwrite a published version'; exit 1; fi
             echo "$IMAGE:$version already exists; waiting for the next minute"
             sleep $((60 - $(date -u +%-S) + 1))
             version=$(date -u +%Y.%m.%d.%H%M)
