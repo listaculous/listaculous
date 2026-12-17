@@ -1,19 +1,18 @@
-# Builds the multi-arch image and publishes it to GHCR on every merge to main.
-#
-# Runs on the self-hosted runners (Mac mini or Beast, whichever is free) so the persistent
-# BuildKit cache makes rebuilds take well under a minute. Only `push` to main (and manual dispatch by a
-# maintainer) can reach these machines; pull requests never run here (see ci.yml).
+# Owner pushes compile both Linux binaries in one disposable Rivet guest. Only the
+# trusted main publisher (Mac mini or Beast) may log in to GHCR. A manual main
+# dispatch uses the original Dockerfile and persistent builder if Rivet is down.
+# Never enable pull_request on this workflow.
 name: Release image
 
 on:
   push:
-    branches: [main, ci/rivet-native]
+    branches: [main]
     paths-ignore: ["**.md", "LICENSE", "assets/**", ".github/workflows/ci.yml"]
   workflow_dispatch:
 
 # A newer merge supersedes an in-progress build.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-main
   cancel-in-progress: true
 
 permissions:
@@ -64,7 +63,9 @@ jobs:
     runs-on: [self-hosted, listaculous]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - name: Download the exact guest build
         if: needs.native.result == 'success'
